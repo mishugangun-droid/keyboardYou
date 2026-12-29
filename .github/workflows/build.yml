@@ -1,0 +1,391 @@
+name: Build KeyboardYou
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Create project
+        run: |
+          set -e
+          cat > settings.gradle <<'ENDFILE'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "KeyboardYou"
+          include ':app'
+          ENDFILE
+          mkdir -p app
+          cat > app/build.gradle <<'ENDFILE'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'you.keyboard'
+              compileSdk 34
+              defaultConfig { applicationId 'you.keyboard'; minSdk 29; targetSdk 34; versionCode 1; versionName '0.1.0' }
+          }
+          ENDFILE
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'ENDFILE'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <application android:label="KeyboardYou" android:icon="@drawable/icon" android:theme="@android:style/Theme.DeviceDefault.DayNight">
+              <activity android:name=".SettingsActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".KeyboardService" android:exported="true" android:permission="android.permission.BIND_INPUT_METHOD">
+                <intent-filter><action android:name="android.view.InputMethod"/></intent-filter>
+                <meta-data android:name="android.view.im" android:resource="@xml/method"/>
+              </service>
+            </application>
+          </manifest>
+          ENDFILE
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/method.xml <<'ENDFILE'
+          <input-method xmlns:android="http://schemas.android.com/apk/res/android" android:settingsActivity="you.keyboard.SettingsActivity"/>
+          ENDFILE
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/icon.xml <<'ENDFILE'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="48dp" android:height="48dp" android:viewportWidth="48" android:viewportHeight="48">
+            <path android:fillColor="#4B2E9E" android:pathData="M24,2a22,22 0,1 0,0.1 0z"/>
+            <path android:fillColor="#E9E1FA" android:pathData="M10,15h28v18H10z"/>
+            <path android:fillColor="#4B2E9E" android:pathData="M13,18h4v4h-4zM19,18h4v4h-4zM25,18h4v4h-4zM31,18h4v4h-4zM16,27h16v3H16z"/>
+          </vector>
+          ENDFILE
+          mkdir -p app/src/main/java/you/keyboard
+          cat > app/src/main/java/you/keyboard/Theme.java <<'ENDFILE'
+          package you.keyboard;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.content.res.Configuration;
+          import android.graphics.Color;
+          import android.graphics.drawable.GradientDrawable;
+          import android.os.Build;
+
+          final class Theme {
+              final int bg, key, tone, accent, text, onAccent;
+              final float radius;
+
+              Theme(Context c) {
+                  SharedPreferences p = prefs(c);
+                  int choice = p.getInt("color", 0);
+                  radius = p.getInt("radius", 14) * c.getResources().getDisplayMetrics().density;
+                  boolean dark = (c.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+                  text = dark ? Color.WHITE : Color.BLACK;
+                  onAccent = dark ? Color.BLACK : Color.WHITE;
+                  if (choice == 0 && Build.VERSION.SDK_INT >= 31) {
+                      bg = c.getColor(dark ? android.R.color.system_neutral1_900 : android.R.color.system_neutral1_50);
+                      key = dark ? c.getColor(android.R.color.system_neutral1_700) : Color.WHITE;
+                      tone = c.getColor(dark ? android.R.color.system_accent2_700 : android.R.color.system_accent2_100);
+                      accent = c.getColor(dark ? android.R.color.system_accent1_200 : android.R.color.system_accent1_600);
+                  } else {
+                      float[] hues = {258, 258, 215, 140, 25, 340};
+                      float h = hues[Math.max(0, Math.min(choice, 5))];
+                      bg = hsv(h, dark ? 0.2f : 0.05f, dark ? 0.11f : 0.96f);
+                      key = hsv(h, dark ? 0.18f : 0f, dark ? 0.24f : 1f);
+                      tone = hsv(h, dark ? 0.4f : 0.2f, dark ? 0.35f : 0.95f);
+                      accent = hsv(h, dark ? 0.3f : 0.7f, dark ? 0.95f : 0.62f);
+                  }
+              }
+
+              static SharedPreferences prefs(Context c) {
+                  return c.getSharedPreferences("kb", Context.MODE_PRIVATE);
+              }
+
+              static int hsv(float h, float s, float v) {
+                  return Color.HSVToColor(new float[]{h, s, v});
+              }
+
+              GradientDrawable shape(int color) {
+                  GradientDrawable d = new GradientDrawable();
+                  d.setColor(color);
+                  d.setCornerRadius(radius);
+                  return d;
+              }
+          }
+          ENDFILE
+          mkdir -p app/src/main/java/you/keyboard
+          cat > app/src/main/java/you/keyboard/KeyboardService.java <<'ENDFILE'
+          package you.keyboard;
+
+          import android.inputmethodservice.InputMethodService;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.text.InputType;
+          import android.view.Gravity;
+          import android.view.HapticFeedbackConstants;
+          import android.view.KeyEvent;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import android.view.inputmethod.EditorInfo;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+
+          public class KeyboardService extends InputMethodService {
+              private static final String[][] PAGES = {
+                  {"йцукенгшщзх", "фывапролджэ", "ячсмитьбюъё"},
+                  {"qwertyuiop", "asdfghjkl", "zxcvbnm"},
+                  {"1234567890", "-/:;()₽&@\"", ".,?!'+=*#%"}
+              };
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private LinearLayout root;
+              private Theme theme;
+              private int page = 0, lang = 0;
+              private boolean shift = false, caps = false;
+              private long lastShift = 0;
+              private final Runnable repeat = new Runnable() {
+                  @Override public void run() {
+                      sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL);
+                      handler.postDelayed(this, 60);
+                  }
+              };
+
+              @Override public View onCreateInputView() {
+                  root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  draw();
+                  return root;
+              }
+
+              @Override public void onStartInputView(EditorInfo info, boolean restarting) {
+                  super.onStartInputView(info, restarting);
+                  int type = info.inputType & InputType.TYPE_MASK_CLASS;
+                  page = type == InputType.TYPE_CLASS_NUMBER || type == InputType.TYPE_CLASS_PHONE ? 2 : lang;
+                  shift = false;
+                  caps = false;
+                  draw();
+              }
+
+              @Override public void onFinishInputView(boolean finishing) {
+                  handler.removeCallbacks(repeat);
+                  super.onFinishInputView(finishing);
+              }
+
+              private int dp(int v) {
+                  return Math.round(v * getResources().getDisplayMetrics().density);
+              }
+
+              private LinearLayout row() {
+                  LinearLayout r = new LinearLayout(this);
+                  root.addView(r, new LinearLayout.LayoutParams(-1, -2));
+                  return r;
+              }
+
+              private TextView key(LinearLayout r, String label, float weight, int color, int textColor, Runnable action) {
+                  TextView k = new TextView(this);
+                  k.setText(label);
+                  k.setTextSize(20);
+                  k.setGravity(Gravity.CENTER);
+                  k.setTextColor(textColor);
+                  k.setBackground(theme.shape(color));
+                  k.setOnClickListener(v -> {
+                      tap(v);
+                      action.run();
+                  });
+                  boolean land = getResources().getConfiguration().orientation == 2;
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(land ? 42 : 52), weight);
+                  lp.setMargins(dp(2), dp(3), dp(2), dp(3));
+                  r.addView(k, lp);
+                  return k;
+              }
+
+              private void tap(View v) {
+                  if (Theme.prefs(this).getBoolean("vibro", true)) {
+                      v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                  }
+              }
+
+              private void type(String s) {
+                  if (getCurrentInputConnection() != null) getCurrentInputConnection().commitText(s, 1);
+                  if (shift && !caps) {
+                      shift = false;
+                      draw();
+                  }
+              }
+
+              private void draw() {
+                  if (root == null) return;
+                  theme = new Theme(this);
+                  root.removeAllViews();
+                  root.setBackgroundColor(theme.bg);
+                  root.setPadding(dp(3), dp(6), dp(3), dp(12));
+                  for (int i = 0; i < 3; i++) {
+                      LinearLayout r = row();
+                      if (i == 2 && page != 2) {
+                          key(r, caps ? "⇪" : "⇧", 1.4f, shift ? theme.accent : theme.tone, shift ? theme.onAccent : theme.text, this::onShift);
+                      }
+                      for (char ch : PAGES[page][i].toCharArray()) {
+                          String s = String.valueOf(ch);
+                          String shown = shift ? s.toUpperCase() : s;
+                          key(r, shown, 1f, theme.key, theme.text, () -> type(shown));
+                      }
+                      if (i == 2) addDelete(r);
+                  }
+                  LinearLayout r = row();
+                  key(r, page == 2 ? "АБВ" : "123", 1.5f, theme.tone, theme.text, () -> {
+                      page = page == 2 ? lang : 2;
+                      shift = false;
+                      draw();
+                  });
+                  key(r, lang == 0 ? "RU" : "EN", 1.3f, theme.tone, theme.text, () -> {
+                      lang = 1 - lang;
+                      page = lang;
+                      draw();
+                  });
+                  key(r, ",", 1f, theme.key, theme.text, () -> type(","));
+                  key(r, lang == 0 ? "пробел" : "space", 5f, theme.key, theme.text, () -> type(" "));
+                  key(r, ".", 1f, theme.key, theme.text, () -> type("."));
+                  key(r, "↵", 1.8f, theme.accent, theme.onAccent, this::onEnter);
+              }
+
+              private void addDelete(LinearLayout r) {
+                  TextView del = key(r, "⌫", 1.4f, theme.tone, theme.text, () -> sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL));
+                  del.setOnTouchListener((v, e) -> {
+                      if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                          tap(v);
+                          sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL);
+                          handler.postDelayed(repeat, 350);
+                      } else if (e.getAction() == MotionEvent.ACTION_UP || e.getAction() == MotionEvent.ACTION_CANCEL) {
+                          handler.removeCallbacks(repeat);
+                      }
+                      return true;
+                  });
+              }
+
+              private void onShift() {
+                  long now = System.currentTimeMillis();
+                  if (shift && !caps && now - lastShift < 400) {
+                      caps = true;
+                  } else {
+                      shift = !shift;
+                      caps = false;
+                  }
+                  lastShift = now;
+                  draw();
+              }
+
+              private void onEnter() {
+                  EditorInfo info = getCurrentInputEditorInfo();
+                  int action = info == null ? EditorInfo.IME_ACTION_NONE : info.imeOptions & EditorInfo.IME_MASK_ACTION;
+                  boolean plain = info == null || (info.imeOptions & EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0
+                          || action == EditorInfo.IME_ACTION_NONE || action == EditorInfo.IME_ACTION_UNSPECIFIED;
+                  if (plain) sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER);
+                  else if (getCurrentInputConnection() != null) getCurrentInputConnection().performEditorAction(action);
+              }
+          }
+          ENDFILE
+          mkdir -p app/src/main/java/you/keyboard
+          cat > app/src/main/java/you/keyboard/SettingsActivity.java <<'ENDFILE'
+          package you.keyboard;
+
+          import android.app.Activity;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.view.inputmethod.InputMethodManager;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.Switch;
+          import android.widget.TextView;
+
+          public class SettingsActivity extends Activity {
+              private LinearLayout box;
+              private Theme theme;
+
+              @Override protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  build();
+              }
+
+              private void build() {
+                  theme = new Theme(this);
+                  box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  int pad = dp(24);
+                  box.setPadding(pad, pad, pad, pad);
+
+                  label("KeyboardYou", 32);
+                  label("Включение клавиатуры", 18);
+                  button("1. Включить KeyboardYou", () -> startActivity(new Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)));
+                  button("2. Выбрать KeyboardYou", () ->
+                          ((InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE)).showInputMethodPicker());
+
+                  label("Цвет", 18);
+                  String[] colors = {"Как в системе", "Фиолетовый", "Синий", "Зелёный", "Оранжевый", "Розовый"};
+                  int color = Theme.prefs(this).getInt("color", 0);
+                  button(colors[color] + " (нажми, чтобы сменить)", () -> save("color", (color + 1) % colors.length));
+
+                  label("Форма клавиш", 18);
+                  int radius = Theme.prefs(this).getInt("radius", 14);
+                  String name = radius == 14 ? "Мягкие" : radius == 30 ? "Круглые" : "Квадратные";
+                  button(name + " (нажми, чтобы сменить)", () -> save("radius", radius == 14 ? 30 : radius == 30 ? 4 : 14));
+
+                  Switch vibro = new Switch(this);
+                  vibro.setText("Вибрация при нажатии");
+                  vibro.setChecked(Theme.prefs(this).getBoolean("vibro", true));
+                  vibro.setOnCheckedChangeListener((v, on) -> Theme.prefs(this).edit().putBoolean("vibro", on).apply());
+                  add(vibro);
+
+                  label("Проверка", 18);
+                  EditText test = new EditText(this);
+                  test.setHint("Напиши что-нибудь");
+                  add(test);
+
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.setFitsSystemWindows(true);
+                  scroll.addView(box);
+                  setContentView(scroll);
+              }
+
+              private void save(String key, int value) {
+                  Theme.prefs(this).edit().putInt(key, value).apply();
+                  build();
+              }
+
+              private int dp(int v) {
+                  return Math.round(v * getResources().getDisplayMetrics().density);
+              }
+
+              private void add(android.view.View v) {
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+                  lp.topMargin = dp(10);
+                  box.addView(v, lp);
+              }
+
+              private void label(String text, int size) {
+                  TextView t = new TextView(this);
+                  t.setText(text);
+                  t.setTextSize(size);
+                  t.setPadding(0, dp(12), 0, 0);
+                  add(t);
+              }
+
+              private void button(String text, Runnable action) {
+                  Button b = new Button(this);
+                  b.setText(text);
+                  b.setAllCaps(false);
+                  b.setTextColor(theme.onAccent);
+                  b.setBackground(theme.shape(theme.accent));
+                  b.setOnClickListener(v -> action.run());
+                  add(b);
+              }
+          }
+          ENDFILE
+      - name: Build APK
+        run: gradle :app:assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KeyboardYou-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
