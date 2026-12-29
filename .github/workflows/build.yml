@@ -28,7 +28,7 @@ jobs:
           android {
               namespace 'you.keyboard'
               compileSdk 34
-              defaultConfig { applicationId 'you.keyboard'; minSdk 29; targetSdk 34; versionCode 1; versionName '0.1.0' }
+              defaultConfig { applicationId 'you.keyboard'; minSdk 29; targetSdk 34; versionCode 2; versionName '0.2.0' }
           }
           ENDFILE
           mkdir -p app/src/main
@@ -78,8 +78,9 @@ jobs:
               Theme(Context c) {
                   SharedPreferences p = prefs(c);
                   int choice = p.getInt("color", 0);
+                  int mode = p.getInt("mode", 0);
                   radius = p.getInt("radius", 14) * c.getResources().getDisplayMetrics().density;
-                  boolean dark = (c.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+                  boolean dark = mode == 2 || (mode == 0 && (c.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES);
                   text = dark ? Color.WHITE : Color.BLACK;
                   onAccent = dark ? Color.BLACK : Color.WHITE;
                   if (choice == 0 && Build.VERSION.SDK_INT >= 31) {
@@ -89,7 +90,7 @@ jobs:
                       accent = c.getColor(dark ? android.R.color.system_accent1_200 : android.R.color.system_accent1_600);
                   } else {
                       float[] hues = {258, 258, 215, 140, 25, 340};
-                      float h = hues[Math.max(0, Math.min(choice, 5))];
+                      float h = choice == 6 ? p.getInt("hue", 180) : hues[Math.max(0, Math.min(choice, 5))];
                       bg = hsv(h, dark ? 0.2f : 0.05f, dark ? 0.11f : 0.96f);
                       key = hsv(h, dark ? 0.18f : 0f, dark ? 0.24f : 1f);
                       tone = hsv(h, dark ? 0.4f : 0.2f, dark ? 0.35f : 0.95f);
@@ -117,7 +118,10 @@ jobs:
           cat > app/src/main/java/you/keyboard/KeyboardService.java <<'ENDFILE'
           package you.keyboard;
 
+          import android.graphics.drawable.Drawable;
           import android.inputmethodservice.InputMethodService;
+          import android.media.AudioManager;
+          import android.view.animation.OvershootInterpolator;
           import android.os.Handler;
           import android.os.Looper;
           import android.text.InputType;
@@ -183,7 +187,7 @@ jobs:
               private TextView key(LinearLayout r, String label, float weight, int color, int textColor, Runnable action) {
                   TextView k = new TextView(this);
                   k.setText(label);
-                  k.setTextSize(20);
+                  k.setTextSize(Theme.prefs(this).getInt("text", 20));
                   k.setGravity(Gravity.CENTER);
                   k.setTextColor(textColor);
                   k.setBackground(theme.shape(color));
@@ -192,13 +196,42 @@ jobs:
                       action.run();
                   });
                   boolean land = getResources().getConfiguration().orientation == 2;
-                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(land ? 42 : 52), weight);
-                  lp.setMargins(dp(2), dp(3), dp(2), dp(3));
+                  int height = Theme.prefs(this).getInt("height", 52);
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(land ? height * 4 / 5 : height), weight);
+                  int gap = Theme.prefs(this).getInt("gap", 3);
+                  lp.setMargins(dp(gap), dp(gap), dp(gap), dp(gap));
+                  if (color == theme.key && !Theme.prefs(this).getBoolean("frames", true)) k.setBackground(theme.shape(theme.bg));
+                  k.setOnTouchListener((v, e) -> {
+                      animatePress(v, e.getAction());
+                      return false;
+                  });
                   r.addView(k, lp);
                   return k;
               }
 
+              private void icon(TextView k, int id, int color) {
+                  Drawable d = getDrawable(id).mutate();
+                  d.setTint(color);
+                  k.setText("");
+                  k.setForeground(d);
+                  k.setForegroundGravity(Gravity.CENTER);
+              }
+
+              private void animatePress(View v, int action) {
+                  int style = Theme.prefs(this).getInt("anim", 1);
+                  if (style == 0) return;
+                  if (action == MotionEvent.ACTION_DOWN) {
+                      float scale = style == 3 ? 1.15f : 0.85f;
+                      v.animate().scaleX(scale).scaleY(scale).alpha(style == 2 ? 0.4f : 1f).setDuration(60).start();
+                  } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                      v.animate().scaleX(1f).scaleY(1f).alpha(1f).setInterpolator(new OvershootInterpolator(4f)).setDuration(220).start();
+                  }
+              }
+
               private void tap(View v) {
+                  if (Theme.prefs(this).getBoolean("sound", false)) {
+                      ((AudioManager) getSystemService(AUDIO_SERVICE)).playSoundEffect(AudioManager.FX_KEYPRESS_STANDARD, 0.5f);
+                  }
                   if (Theme.prefs(this).getBoolean("vibro", true)) {
                       v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
                   }
@@ -218,10 +251,17 @@ jobs:
                   root.removeAllViews();
                   root.setBackgroundColor(theme.bg);
                   root.setPadding(dp(3), dp(6), dp(3), dp(12));
+                  if (page != 2 && Theme.prefs(this).getBoolean("numbers", false)) {
+                      LinearLayout top = row();
+                      for (char ch : "1234567890".toCharArray()) {
+                          String s = String.valueOf(ch);
+                          key(top, s, 1f, theme.key, theme.text, () -> type(s));
+                      }
+                  }
                   for (int i = 0; i < 3; i++) {
                       LinearLayout r = row();
                       if (i == 2 && page != 2) {
-                          key(r, caps ? "⇪" : "⇧", 1.4f, shift ? theme.accent : theme.tone, shift ? theme.onAccent : theme.text, this::onShift);
+                          icon(key(r, "", 1.4f, shift ? theme.accent : theme.tone, theme.text, this::onShift), caps ? R.drawable.ic_caps : R.drawable.ic_shift, shift ? theme.onAccent : theme.text);
                       }
                       for (char ch : PAGES[page][i].toCharArray()) {
                           String s = String.valueOf(ch);
@@ -236,20 +276,27 @@ jobs:
                       shift = false;
                       draw();
                   });
-                  key(r, lang == 0 ? "RU" : "EN", 1.3f, theme.tone, theme.text, () -> {
+                  TextView globe = key(r, "", 1.3f, theme.tone, theme.text, () -> {
                       lang = 1 - lang;
                       page = lang;
                       draw();
                   });
+                  icon(globe, R.drawable.ic_lang, theme.text);
                   key(r, ",", 1f, theme.key, theme.text, () -> type(","));
                   key(r, lang == 0 ? "пробел" : "space", 5f, theme.key, theme.text, () -> type(" "));
                   key(r, ".", 1f, theme.key, theme.text, () -> type("."));
-                  key(r, "↵", 1.8f, theme.accent, theme.onAccent, this::onEnter);
+                  TextView enter = key(r, "", 1.8f, theme.accent, theme.onAccent, this::onEnter);
+                  EditorInfo info = getCurrentInputEditorInfo();
+                  int action = info == null ? 0 : info.imeOptions & EditorInfo.IME_MASK_ACTION;
+                  icon(enter, action == EditorInfo.IME_ACTION_SEARCH ? R.drawable.ic_search
+                          : action == EditorInfo.IME_ACTION_SEND ? R.drawable.ic_send : R.drawable.ic_enter, theme.onAccent);
               }
 
               private void addDelete(LinearLayout r) {
-                  TextView del = key(r, "⌫", 1.4f, theme.tone, theme.text, () -> sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL));
+                  TextView del = key(r, "", 1.4f, theme.tone, theme.text, () -> sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL));
+                  icon(del, R.drawable.ic_delete, theme.text);
                   del.setOnTouchListener((v, e) -> {
+                      animatePress(v, e.getAction());
                       if (e.getAction() == MotionEvent.ACTION_DOWN) {
                           tap(v);
                           sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL);
@@ -297,12 +344,14 @@ jobs:
           import android.widget.EditText;
           import android.widget.LinearLayout;
           import android.widget.ScrollView;
+          import android.widget.SeekBar;
           import android.widget.Switch;
           import android.widget.TextView;
 
           public class SettingsActivity extends Activity {
               private LinearLayout box;
               private Theme theme;
+              private ScrollView current;
 
               @Override protected void onCreate(Bundle state) {
                   super.onCreate(state);
@@ -323,30 +372,71 @@ jobs:
                           ((InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE)).showInputMethodPicker());
 
                   label("Цвет", 18);
-                  String[] colors = {"Как в системе", "Фиолетовый", "Синий", "Зелёный", "Оранжевый", "Розовый"};
-                  int color = Theme.prefs(this).getInt("color", 0);
-                  button(colors[color] + " (нажми, чтобы сменить)", () -> save("color", (color + 1) % colors.length));
-
-                  label("Форма клавиш", 18);
-                  int radius = Theme.prefs(this).getInt("radius", 14);
-                  String name = radius == 14 ? "Мягкие" : radius == 30 ? "Круглые" : "Квадратные";
-                  button(name + " (нажми, чтобы сменить)", () -> save("radius", radius == 14 ? 30 : radius == 30 ? 4 : 14));
-
-                  Switch vibro = new Switch(this);
-                  vibro.setText("Вибрация при нажатии");
-                  vibro.setChecked(Theme.prefs(this).getBoolean("vibro", true));
-                  vibro.setOnCheckedChangeListener((v, on) -> Theme.prefs(this).edit().putBoolean("vibro", on).apply());
-                  add(vibro);
+                  choice("color", 0, "Как в системе", "Фиолетовый", "Синий", "Зелёный", "Оранжевый", "Розовый", "Свой оттенок");
+                  slider("Свой оттенок", "hue", 0, 359, 180);
+                  label("Тема", 18);
+                  choice("mode", 0, "Как в системе", "Светлая", "Тёмная");
+                  label("Анимация нажатия", 18);
+                  choice("anim", 1, "Без анимации", "Пружина", "Затухание", "Увеличение");
+                  label("Клавиши", 18);
+                  slider("Скругление", "radius", 0, 30, 14);
+                  slider("Высота", "height", 40, 70, 52);
+                  slider("Расстояние", "gap", 0, 6, 3);
+                  slider("Размер букв", "text", 14, 30, 20);
+                  toggle("Рамки клавиш", "frames", true);
+                  toggle("Ряд цифр", "numbers", false);
+                  toggle("Вибрация", "vibro", true);
+                  toggle("Звук нажатия", "sound", false);
+                  button("Сбросить настройки", () -> {
+                      Theme.prefs(this).edit().clear().apply();
+                      build();
+                  });
 
                   label("Проверка", 18);
                   EditText test = new EditText(this);
                   test.setHint("Напиши что-нибудь");
                   add(test);
 
+                  int y = current == null ? 0 : current.getScrollY();
                   ScrollView scroll = new ScrollView(this);
+                  current = scroll;
+                  scroll.post(() -> scroll.scrollTo(0, y));
                   scroll.setFitsSystemWindows(true);
                   scroll.addView(box);
                   setContentView(scroll);
+              }
+
+              private void choice(String key, int def, String... names) {
+                  int now = Theme.prefs(this).getInt(key, def) % names.length;
+                  button(names[now] + "  ›", () -> save(key, (now + 1) % names.length));
+              }
+
+              private void slider(String title, String key, int min, int max, int def) {
+                  TextView t = new TextView(this);
+                  int now = Theme.prefs(this).getInt(key, def);
+                  t.setText(title + ": " + now);
+                  add(t);
+                  SeekBar bar = new SeekBar(this);
+                  bar.setMin(min);
+                  bar.setMax(max);
+                  bar.setProgress(now);
+                  bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      @Override public void onProgressChanged(SeekBar s, int value, boolean user) {
+                          t.setText(title + ": " + value);
+                          if (user) Theme.prefs(SettingsActivity.this).edit().putInt(key, value).apply();
+                      }
+                      @Override public void onStartTrackingTouch(SeekBar s) {}
+                      @Override public void onStopTrackingTouch(SeekBar s) {}
+                  });
+                  add(bar);
+              }
+
+              private void toggle(String title, String key, boolean def) {
+                  Switch s = new Switch(this);
+                  s.setText(title);
+                  s.setChecked(Theme.prefs(this).getBoolean(key, def));
+                  s.setOnCheckedChangeListener((v, on) -> Theme.prefs(this).edit().putBoolean(key, on).apply());
+                  add(s);
               }
 
               private void save(String key, int value) {
@@ -382,6 +472,48 @@ jobs:
                   add(b);
               }
           }
+          ENDFILE
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/ic_shift.xml <<'ENDFILE'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+            <path android:strokeColor="#000000" android:strokeWidth="2" android:strokeLineCap="round" android:strokeLineJoin="round" android:fillColor="#00000000" android:pathData="M12,4L4,12h4v7h8v-7h4z"/>
+          </vector>
+          ENDFILE
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/ic_caps.xml <<'ENDFILE'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+            <path android:strokeColor="#000000" android:strokeWidth="2" android:strokeLineCap="round" android:strokeLineJoin="round" android:fillColor="#00000000" android:pathData="M12,3L4,11h4v5h8v-5h4zM8,20h8"/>
+          </vector>
+          ENDFILE
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/ic_delete.xml <<'ENDFILE'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+            <path android:strokeColor="#000000" android:strokeWidth="2" android:strokeLineCap="round" android:strokeLineJoin="round" android:fillColor="#00000000" android:pathData="M9,5h11v14H9L3,12zM12,9l5,6M17,9l-5,6"/>
+          </vector>
+          ENDFILE
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/ic_enter.xml <<'ENDFILE'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+            <path android:strokeColor="#000000" android:strokeWidth="2" android:strokeLineCap="round" android:strokeLineJoin="round" android:fillColor="#00000000" android:pathData="M19,5v7H6M10,8l-4,4l4,4"/>
+          </vector>
+          ENDFILE
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/ic_search.xml <<'ENDFILE'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+            <path android:strokeColor="#000000" android:strokeWidth="2" android:strokeLineCap="round" android:strokeLineJoin="round" android:fillColor="#00000000" android:pathData="M11,4a7,7 0,1 0,0.1 0zM16,16l5,5"/>
+          </vector>
+          ENDFILE
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/ic_send.xml <<'ENDFILE'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+            <path android:strokeColor="#000000" android:strokeWidth="2" android:strokeLineCap="round" android:strokeLineJoin="round" android:fillColor="#00000000" android:pathData="M3,4l18,8l-18,8l3,-8zM6,12h15"/>
+          </vector>
+          ENDFILE
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/ic_lang.xml <<'ENDFILE'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+            <path android:strokeColor="#000000" android:strokeWidth="2" android:strokeLineCap="round" android:strokeLineJoin="round" android:fillColor="#00000000" android:pathData="M12,3a9,9 0,1 0,0.1 0zM3,12h18M12,3c-5,5 -5,13 0,18M12,3c5,5 5,13 0,18"/>
+          </vector>
           ENDFILE
       - name: Build APK
         run: gradle :app:assembleDebug --no-daemon
